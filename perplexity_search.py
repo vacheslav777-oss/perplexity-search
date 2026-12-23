@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime
 from typing import Any, Sequence
 
 import perplexity
@@ -35,6 +36,15 @@ def _validate_query(query: str | Sequence[str]) -> None:
             raise SearchConfigurationError("each query must be at most 8192 UTF-8 bytes")
 
 
+def _validate_date_filter(value: str | None, name: str) -> None:
+    if value is None:
+        return
+    try:
+        datetime.strptime(value, "%m/%d/%Y")
+    except ValueError as exc:
+        raise SearchConfigurationError(f"{name} must use MM/DD/YYYY format") from exc
+
+
 def search_web(
     query: str | Sequence[str],
     *,
@@ -44,6 +54,10 @@ def search_web(
     search_language_filter: Sequence[str] | None = None,
     max_tokens_per_page: int | None = None,
     search_recency_filter: str | None = None,
+    search_after_date_filter: str | None = None,
+    search_before_date_filter: str | None = None,
+    last_updated_after_filter: str | None = None,
+    last_updated_before_filter: str | None = None,
     client: Any | None = None,
 ) -> dict[str, Any]:
     """Return deduplicated, ranked Search API results as plain JSON-compatible data."""
@@ -56,6 +70,17 @@ def search_web(
         raise SearchConfigurationError("search_recency_filter must be hour, day, week, month, or year")
     if max_tokens_per_page is not None and not 1 <= max_tokens_per_page <= 1_000_000:
         raise SearchConfigurationError("max_tokens_per_page must be between 1 and 1000000")
+    if search_recency_filter and (search_after_date_filter or search_before_date_filter):
+        raise SearchConfigurationError(
+            "search_recency_filter cannot be combined with publication date bounds"
+        )
+    for name, value in (
+        ("search_after_date_filter", search_after_date_filter),
+        ("search_before_date_filter", search_before_date_filter),
+        ("last_updated_after_filter", last_updated_after_filter),
+        ("last_updated_before_filter", last_updated_before_filter),
+    ):
+        _validate_date_filter(value, name)
     if not os.environ.get("PERPLEXITY_API_KEY") and client is None:
         raise SearchConfigurationError(
             "PERPLEXITY_API_KEY is not set. Create a key at https://console.perplexity.ai and export it."
@@ -68,6 +93,10 @@ def search_web(
         "search_language_filter": list(search_language_filter) if search_language_filter else None,
         "max_tokens_per_page": max_tokens_per_page,
         "search_recency_filter": search_recency_filter,
+        "search_after_date_filter": search_after_date_filter,
+        "search_before_date_filter": search_before_date_filter,
+        "last_updated_after_filter": last_updated_after_filter,
+        "last_updated_before_filter": last_updated_before_filter,
     }
     request.update({key: value for key, value in optional.items() if value is not None})
 
@@ -76,12 +105,22 @@ def search_web(
         response = api.search.create(**request)
     except perplexity.RateLimitError as exc:
         retry_after = exc.response.headers.get("retry-after")
-        raise SearchAPIError("Perplexity rate limit reached (HTTP 429). Retry after the indicated interval.",
-                             429, retry_after) from None
+        raise SearchAPIError(
+            "Perplexity rate limit reached (HTTP 429). Wait for Retry-After before retrying.",
+            429,
+            retry_after,
+        ) from None
     except perplexity.AuthenticationError:
-        raise SearchAPIError("Perplexity authentication failed (HTTP 401). Check PERPLEXITY_API_KEY.", 401) from None
+        raise SearchAPIError(
+            "Perplexity authentication failed (HTTP 401). Check PERPLEXITY_API_KEY.", 401
+        ) from None
     except perplexity.APIStatusError as exc:
-        raise SearchAPIError(f"Perplexity Search API returned HTTP {exc.status_code}.", exc.status_code) from None
+        retry_after = exc.response.headers.get("retry-after") if exc.status_code == 429 else None
+        raise SearchAPIError(
+            f"Perplexity Search API returned HTTP {exc.status_code}.",
+            exc.status_code,
+            retry_after,
+        ) from None
     except perplexity.APIConnectionError:
         raise SearchAPIError("Could not connect to the Perplexity API.") from None
 
@@ -110,15 +149,28 @@ def main() -> int:
     parser.add_argument("--country", help="Two-letter ISO country code, e.g. US or GB.")
     parser.add_argument("--domain", action="append", dest="domains", help="Domain filter; prefix with - to exclude. Repeatable.")
     parser.add_argument("--language", action="append", dest="languages", help="ISO 639-1 language code; repeatable.")
-    parser.add_argument("--max-tokens-per-page", type=int)
+    parser.add_argument("--max-tokens-per-page", type=int, help="Maximum extracted snippet tokens per page.")
     parser.add_argument("--recency", choices=("hour", "day", "week", "month", "year"))
+    parser.add_argument("--after", dest="after_date", help="Publication date lower bound, MM/DD/YYYY.")
+    parser.add_argument("--before", dest="before_date", help="Publication date upper bound, MM/DD/YYYY.")
+    parser.add_argument("--updated-after", help="Last-updated date lower bound, MM/DD/YYYY.")
+    parser.add_argument("--updated-before", help="Last-updated date upper bound, MM/DD/YYYY.")
     args = parser.parse_args()
     query: str | list[str] = args.query[0] if len(args.query) == 1 else args.query
     try:
-        result = search_web(query, max_results=args.max_results, country=args.country,
-                            search_domain_filter=args.domains, search_language_filter=args.languages,
-                            max_tokens_per_page=args.max_tokens_per_page,
-                            search_recency_filter=args.recency)
+        result = search_web(
+            query,
+            max_results=args.max_results,
+            country=args.country,
+            search_domain_filter=args.domains,
+            search_language_filter=args.languages,
+            max_tokens_per_page=args.max_tokens_per_page,
+            search_recency_filter=args.recency,
+            search_after_date_filter=args.after_date,
+            search_before_date_filter=args.before_date,
+            last_updated_after_filter=args.updated_after,
+            last_updated_before_filter=args.updated_before,
+        )
     except (SearchConfigurationError, SearchAPIError) as exc:
         detail = f" (Retry-After: {exc.retry_after})" if isinstance(exc, SearchAPIError) and exc.retry_after else ""
         print(f"Error: {exc}{detail}", file=sys.stderr)
