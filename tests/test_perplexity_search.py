@@ -24,14 +24,45 @@ class SearchWebTests(unittest.TestCase):
         self.assertEqual([r["url"] for r in result["results"]], ["https://example.com/a", "https://example.com/b"])
 
     def test_passes_supported_filters(self):
-        search_web(["first query", "second query"], country="us",
-                   search_domain_filter=["example.com", "-spam.example"],
-                   search_language_filter=["en"], max_tokens_per_page=1200,
-                   search_recency_filter="week", client=self.client)
+        search_web(
+            ["first query", "second query"],
+            country="us",
+            search_domain_filter=["example.com", "-spam.example"],
+            search_language_filter=["en"],
+            max_tokens_per_page=1200,
+            search_recency_filter="week",
+            client=self.client,
+        )
         kwargs = self.client.search.create.call_args.kwargs
         self.assertEqual(kwargs["country"], "US")
         self.assertEqual(kwargs["search_domain_filter"], ["example.com", "-spam.example"])
         self.assertEqual(kwargs["search_language_filter"], ["en"])
+
+    def test_passes_publication_and_update_date_filters(self):
+        search_web(
+            "date filtered query",
+            search_after_date_filter="03/01/2025",
+            search_before_date_filter="03/31/2025",
+            last_updated_after_filter="04/01/2025",
+            last_updated_before_filter="04/30/2025",
+            client=self.client,
+        )
+        kwargs = self.client.search.create.call_args.kwargs
+        self.assertEqual(kwargs["search_after_date_filter"], "03/01/2025")
+        self.assertEqual(kwargs["last_updated_before_filter"], "04/30/2025")
+
+    def test_recency_cannot_be_combined_with_publication_date_bounds(self):
+        with self.assertRaises(SearchConfigurationError):
+            search_web(
+                "query",
+                search_recency_filter="week",
+                search_after_date_filter="03/01/2025",
+                client=self.client,
+            )
+
+    def test_rejects_invalid_date_format(self):
+        with self.assertRaises(SearchConfigurationError):
+            search_web("query", search_after_date_filter="2025-03-01", client=self.client)
 
     def test_rejects_more_than_five_queries(self):
         with self.assertRaises(SearchConfigurationError):
